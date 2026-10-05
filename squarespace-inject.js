@@ -15,10 +15,100 @@
 (function () {
   'use strict';
 
+  // Bound work from a checkout URL before reading the catalog or touching the cart.
+  var MAX_PRODUCTS_PARAM_CHARS = 1024;
+  var MAX_LINE_ITEMS = 20;
+  var MAX_QUANTITY_PER_LINE = 20;
+  var PRODUCT_TOKEN = /^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}):([1-9][0-9]*)$/i;
+
+  function parseProducts(raw) {
+    if (typeof raw !== 'string' || !raw || raw.length > MAX_PRODUCTS_PARAM_CHARS) {
+      throw new Error('Invalid products parameter');
+    }
+    var tokens = raw.split(',');
+    if (tokens.length > MAX_LINE_ITEMS) throw new Error('Too many products');
+
+    var seen = new Set();
+    return tokens.map(function (token) {
+      var match = PRODUCT_TOKEN.exec(token);
+      if (!match) throw new Error('Invalid product or quantity');
+      var id = match[1].toLowerCase();
+      var qty = Number(match[2]);
+      if (!Number.isSafeInteger(qty) || qty > MAX_QUANTITY_PER_LINE) {
+        throw new Error('Quantity exceeds checkout limit');
+      }
+      if (seen.has(id)) throw new Error('Duplicate product');
+      seen.add(id);
+      return { id: id, qty: qty };
+    });
+  }
+
+  function resolveProducts(requested, catalog) {
+    return requested.map(function (item) {
+      var entry = catalog && catalog[item.id];
+      if (!entry || typeof entry.itemId !== 'string' || typeof entry.sku !== 'string') {
+        throw new Error('A requested product is unavailable');
+      }
+      return { itemId: entry.itemId, sku: entry.sku, qty: item.qty, name: entry.name };
+    });
+  }
+
+  function addResolvedItems(items, addItem) {
+    if (!items.length) return Promise.reject(new Error('No products to add'));
+    var cartToken = null;
+    var addedCount = 0;
+    var sequence = Promise.resolve();
+    items.forEach(function (item) {
+      sequence = sequence.then(function () {
+        return addItem(item.itemId, item.sku, item.qty).then(function (response) {
+          var token = response && response.shoppingCart && response.shoppingCart.cartToken;
+          if (typeof token !== 'string' || !token) throw new Error('Cart confirmation missing');
+          cartToken = token;
+          addedCount++;
+        }).catch(function (err) {
+          var failure = new Error(err && err.message ? err.message : 'Cart addition failed');
+          failure.itemsAdded = addedCount;
+          throw failure;
+        });
+      });
+    });
+    return sequence.then(function () { return cartToken; });
+  }
+
+  // The Node test removes only the surrounding script tags and loads these pure helpers.
+  if (typeof window === 'undefined') {
+    if (typeof module !== 'undefined') {
+      module.exports = { parseProducts: parseProducts, resolveProducts: resolveProducts, addResolvedItems: addResolvedItems };
+    }
+    return;
+  }
+
   var CATALOG_URL = 'https://raw.githubusercontent.com/hcdonia/Nutrivamos-Middleware/main/catalog.json';
   var CATALOG_CACHE_KEY = 'nutrivamos_meta_catalog_v1';
   var STASH_KEY = 'nutrivamos_meta_pending_v1';
+  var PARTIAL_NOTICE_KEY = 'nutrivamos_meta_partial_cart_v1';
   var FALLBACK_REDIRECT = '/shop';
+  var PARTIAL_CART_URL = '/cart?meta_checkout=partial';
+
+  // Keep the cart visible after a partial add, with an explanation on arrival.
+  var cartQuery = new URLSearchParams(window.location.search);
+  var partialNoticeStashed = false;
+  try { partialNoticeStashed = sessionStorage.getItem(PARTIAL_NOTICE_KEY) === '1'; } catch (e) {}
+  if (/^\/cart\/?$/.test(window.location.pathname) && !cartQuery.has('products') &&
+      (partialNoticeStashed || cartQuery.get('meta_checkout') === 'partial')) {
+    try { sessionStorage.removeItem(PARTIAL_NOTICE_KEY); } catch (e) {}
+    var warning = document.createElement('div');
+    warning.setAttribute('role', 'alert');
+    warning.textContent = 'Some items were added, but we could not add everything. Checkout was stopped. Please review your cart before continuing.';
+    warning.style.cssText = 'position:sticky;top:0;z-index:2147483647;padding:16px;background:#fff3cd;color:#222;text-align:center;font-family:-apple-system,BlinkMacSystemFont,Segoe UI,Roboto,sans-serif;';
+    function showPartialCartWarning() { document.body.insertBefore(warning, document.body.firstChild); }
+    if (document.body) showPartialCartWarning();
+    else document.addEventListener('DOMContentLoaded', showPartialCartWarning);
+    return;
+  }
+  if (cartQuery.has('products')) {
+    try { sessionStorage.removeItem(PARTIAL_NOTICE_KEY); } catch (e) {}
+  }
 
   var rawSearch = window.location.search;
   var params = new URLSearchParams(rawSearch);
@@ -84,6 +174,14 @@
     window.location.replace(FALLBACK_REDIRECT);
   }
 
+  function failPartial(reason) {
+    console.error('[meta-checkout]', reason);
+    clearStash();
+    try { sessionStorage.setItem(PARTIAL_NOTICE_KEY, '1'); } catch (e) {}
+    setStatus('Some items were added, but checkout was stopped. Please review your cart.');
+    window.location.replace(PARTIAL_CART_URL);
+  }
+
   function loadCatalog() {
     return fetch(CATALOG_URL, { cache: 'no-cache' })
       .then(function (res) {
@@ -102,18 +200,6 @@
         } catch (e) {}
         throw new Error('No catalog available (fetch failed and no cache)');
       });
-  }
-
-  function parseProducts(raw) {
-    if (!raw) return [];
-    return raw.split(',')
-      .map(function (pair) {
-        var parts = pair.split(':');
-        var id = (parts[0] || '').trim();
-        var qty = parseInt(parts[1], 10);
-        return { id: id, qty: qty };
-      })
-      .filter(function (item) { return item.id && item.qty > 0; });
   }
 
   function addItemToCart(itemId, sku, qty) {
@@ -155,52 +241,22 @@
     });
   }
 
-  var requestedItems = parseProducts(params.get('products'));
+  var requestedItems;
   var couponCode = (params.get('coupon') || '').trim();
-
-  if (requestedItems.length === 0) return failHard('No valid items in products param');
+  try {
+    if (params.getAll('products').length !== 1) throw new Error('Expected one products parameter');
+    requestedItems = parseProducts(params.get('products'));
+  } catch (err) {
+    return failHard(err.message);
+  }
 
   loadCatalog()
     .then(function (catalog) {
-      var resolved = [];
-      var unmapped = [];
-      requestedItems.forEach(function (item) {
-        var entry = catalog[item.id];
-        if (entry) resolved.push({ itemId: entry.itemId, sku: entry.sku, qty: item.qty, name: entry.name });
-        else unmapped.push(item.id);
-      });
-      if (unmapped.length) console.warn('[meta-checkout] Unmapped variant UUIDs:', unmapped);
-      if (resolved.length === 0) return failHard('No requested items resolved against catalog');
-
+      var resolved = resolveProducts(requestedItems, catalog);
       setStatus('Adding ' + resolved.length + ' item' + (resolved.length === 1 ? '' : 's') + ' to your cart...');
-
-      var cartToken = null;
-      var failed = [];
-      var sequence = Promise.resolve();
-      resolved.forEach(function (item) {
-        sequence = sequence.then(function () {
-          return addItemToCart(item.itemId, item.sku, item.qty)
-            .then(function (response) {
-              if (response && response.shoppingCart && response.shoppingCart.cartToken) {
-                cartToken = response.shoppingCart.cartToken;
-              }
-            })
-            .catch(function (err) {
-              console.error('[meta-checkout] Failed to add', item.name, err);
-              failed.push(item.name);
-            });
-        });
-      });
-
-      return sequence.then(function () {
-        if (failed.length === resolved.length) {
-          return failHard('All add-to-cart calls failed');
-        }
-        return cartToken;
-      });
+      return addResolvedItems(resolved, addItemToCart);
     })
     .then(function (cartToken) {
-      if (cartToken === undefined) return;
       if (couponCode && cartToken) {
         setStatus('Applying discount code...');
         return applyCoupon(cartToken, couponCode)
@@ -228,7 +284,9 @@
       window.location.replace('/checkout');
     })
     .catch(function (err) {
-      failHard('Unexpected error: ' + (err && err.message ? err.message : err));
+      var reason = 'Unexpected error: ' + (err && err.message ? err.message : err);
+      if (err && err.itemsAdded > 0) failPartial(reason);
+      else failHard(reason);
     });
 })();
 </script>

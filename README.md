@@ -15,6 +15,8 @@ A client-side script that lets Meta Commerce (Instagram & Facebook Shops) check 
 
 There is **no Vercel, no server, and no hosting cost.** The whole system is the inject script + a JSON file on GitHub.
 
+Checkout links accept up to 20 distinct catalog UUIDs, with 1 to 20 units per variant and a `products` parameter no longer than 1,024 characters. Invalid or unavailable products, or a failure before any confirmed cart addition, send the shopper to `/shop`. If a later addition fails, checkout and coupon application stop, and the shopper goes to `/cart` with a warning to review the partially filled cart. The bridge does not delete items already in the cart.
+
 ## One-time setup
 
 ### 1. Create a Squarespace API key
@@ -74,14 +76,14 @@ Meta will automatically run a test with sample products from your catalog. As lo
 
 ## Updating the catalog (fully automatic)
 
-You don't have to do anything. A GitHub Actions workflow ([`.github/workflows/sync-catalog.yml`](.github/workflows/sync-catalog.yml)) runs every 15 minutes:
+You don't have to do anything. A GitHub Actions workflow ([`.github/workflows/sync-catalog.yml`](.github/workflows/sync-catalog.yml)) runs every 6 hours:
 
 1. Calls the Squarespace API to fetch the latest catalog
 2. Compares it to `catalog.json` in the repo
 3. If anything changed (new product, new variant, renamed item, etc.), it commits and pushes the update automatically
 4. The Squarespace inject script picks up the new catalog from the GitHub raw URL on the next page load
 
-So when you add a product to your Squarespace store, it will appear in the Meta-checkout flow within ~15 minutes with zero manual work.
+So when you add a product to your Squarespace store, it should appear in the Meta-checkout flow after the next scheduled sync, normally within 6 hours.
 
 **One-time setup for the auto-sync:**
 
@@ -91,7 +93,7 @@ So when you add a product to your Squarespace store, it will appear in the Meta-
 4. Value: paste your Squarespace API key
 5. Save
 
-That's it. The workflow starts running on its 15-minute schedule automatically.
+That's it. The workflow starts running on its 6-hour schedule automatically.
 
 **Want to trigger a sync manually?** Go to the repo → **Actions** tab → **Sync Squarespace Catalog** → **Run workflow** button. Updates within ~30 seconds.
 
@@ -111,7 +113,7 @@ git push
 | `squarespace-inject.js` | The script you paste into Squarespace Code Injection |
 | `catalog.json` | Variant lookup table — keyed by Meta variant UUID (auto-updated) |
 | `scripts/fetch-catalog.js` | Pulls the catalog from the Squarespace API |
-| `.github/workflows/sync-catalog.yml` | GitHub Actions workflow that auto-syncs every 15 min |
+| `.github/workflows/sync-catalog.yml` | GitHub Actions workflow that auto-syncs every 6 hours |
 | `.env.example` | Template for the API key (real `.env` is gitignored) |
 | `.gitignore` | Keeps `.env` and other local files out of git |
 
